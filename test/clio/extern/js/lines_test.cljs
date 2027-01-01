@@ -24,8 +24,8 @@
     (dotimes [_ 1500]
       (let [line (pr-str (value 4)) expected (edn/read-one line) actual (read-line line)]
         (when-not (and (= expected actual) (= (hash expected) (hash actual)))
-          (is (= expected actual) line))))
-    (doseq [line ["" " " "{:a}" "{:a 1 :a 2}" ":a/b/" "{:a \"b}" "{:a \"\\q\"}" "#{1 1}" "[1 2" "1 2" "{:a 1}}" "\"open" "#(inc %)" "@x" ":" "012x" "[1 2] 3"]]
+          (is (= [expected (hash expected)] [actual (hash actual)]) line))))
+    (doseq [line ["" " " "{:a}" "{:a 1 :a 2}" ":a/b/" "{:a \"b}" "{:a \"\\q\"}" "\"a\\/b\"" "\"a\\\\/b\"" "#{1 1}" "[1 2" "1 2" "{:a 1}}" "\"open" "#(inc %)" "@x" ":" "012x" "[1 2] 3"]]
       (let [outcome (fn [f] (try [:value (f line)] (catch :default _ :refused)))]
         (is (= (outcome edn/read-one) (outcome read-line)) line)))))
 

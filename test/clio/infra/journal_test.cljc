@@ -7,6 +7,7 @@
                :cljs [clio.extern.js.runtime :as host])
             [clio.infra.journal :as journal]
             [clio.infra.ledger :as ledger]
+            [clio.infra.schema-store :as store]
             [clio.law.schema :as schema-law]
             [clojure.string :as str]))
 
@@ -196,7 +197,7 @@
             (is (= (range 1 11) (amounts (journal/events log))))
             (journal/append! log [(added 11)])
             (journal/close! log))
-          (is (nil? (reopen)))
+          (journal/close! (journal/open! directory catalog))
           (is (= ["{:event/id \"half"]
                  (map fs/read-text (filter #(str/includes? % ".torn-") (files directory))))))))))
 
@@ -287,6 +288,7 @@
                 position (journal/position log)]
             (is (= {:checkpoint/through through
                     :checkpoint/event-id (:event/id (nth before (dec through)))
+                    :checkpoint/foreign []
                     :checkpoint/dropped (- 200 (count left))
                     :checkpoint/reason "old"}
                    (dissoc checkpoint :checkpoint/at)))
@@ -369,3 +371,147 @@
             "while it is open for writing")
         (is (= events (ledger/read-ledger (first (segments directory)))))
         (journal/close! log)))))
+
+(deftest a-reader-holds-to-what-it-saw
+  (with-open-journal
+    {}
+    (fn [log]
+      (journal/append! log [(added 1)])
+      (let [reader (journal/open-reader (:journal/directory log))]
+        (journal/append! log [(added 2)])
+        (is (= [1] (amounts (journal/events reader {:from 1 :to 2}))) "also in a file that went on")
+        (journal/compact! log {:through 1 :keep? (constantly false) :reason "old"})
+        (is (= :clio.journal/compacted (code-of #(journal/events reader))))
+        (is (= [2] (amounts (journal/events (journal/open-reader (:journal/directory log))))))))))
+
+(deftest a-projection-never-misses-what-a-compaction-drops
+  (with-open-journal
+    {}
+    (fn [log]
+      (journal/append! log (map added [1 2 3]))
+      (let [saved {:projection/seq 1 :projection/event-id (:event/id (journal/event-at log 1))
+                   :projection/state 1}
+            read-lines fs/read-lines
+            compacted (atom false)]
+        ;; right after the position was found to be good
+        (is (= :clio.journal/compacted
+               (with-redefs [fs/read-lines
+                             (fn [path offset size]
+                               (let [lines (read-lines path offset size)]
+                                 (when (compare-and-set! compacted false true)
+                                   (journal/compact! log {:through 2 :keep? (constantly false) :reason "old"}))
+                                 lines))]
+                 (code-of #(journal/advance log saved (fn [sum event] (+ sum (get-in event [:event/data :amount]))))))))))))
+
+(deftest subscribers-hear-in-order-also-of-what-they-append
+  (with-open-journal
+    {}
+    (fn [log]
+      (let [heard (atom [])]
+        (doseq [name [:a :b]]
+          (journal/subscribe! log (fn [events]
+                                    (swap! heard conj [name (amounts events)])
+                                    (when (= [[name [1]]] (filter #(= name (first %)) @heard))
+                                      (journal/append! log [(added (if (= name :a) 2 3))])))))
+        (journal/append! log [(added 1)])
+        (doseq [name [:a :b]]
+          (is (= [[1] [2] [3]] (map second (filter #(= name (first %)) @heard)))))
+        (let [stop (journal/subscribe! log (fn [events]
+                                             (when (= [4] (amounts events)) (journal/append! log [(added 5)]))
+                                             (throw (ex-info "no" {}))))
+              error (error-of #(journal/append! log [(added 4)]))]
+          (is (= [[4] 2] [(amounts (:journal/appended error)) (:subscriber/failures error)]))
+          (stop))
+        (journal/append! log [(added 6)])
+        (is (= [:b [6]] (last (sort-by (comp first second) @heard))) "and goes on after a failure")))))
+
+(deftest an-id-is-for-one-event
+  (with-open-journal
+    {}
+    (fn [log]
+      (with-open-journal
+        {}
+        (fn [copy]
+          (let [[a b c d] (journal/append! log (map added [1 2 3 4]))
+                again (assoc c :event/id (:event/id a))]
+            (is (= :clio.ledger/id-collision (code-of #(journal/append-exact! copy [a b again]))))
+            (is (= [] (journal/events copy)))
+            (journal/append-exact! copy [a b])
+            (is (= :clio.ledger/id-collision (code-of #(journal/append-exact! copy [again]))))
+            (is (= [c] (journal/append-exact! copy [c])))
+            (is (= :clio.ledger/id-collision
+                   (code-of #(journal/append-exact! copy [(assoc d :event/id (:event/id b))]))))
+            (is (= [d] (journal/append-exact! copy [a d])))
+            (journal/append! copy [(added 5)])
+            (let [last-one (journal/event-at copy 5)]
+              (is (= :clio.ledger/id-collision
+                     (code-of #(journal/append-exact! copy [(assoc last-one :event/seq 6 :event/id (:event/id a)
+                                                                   :event/causes [(:event/id last-one)])])))))
+            (is (= [1 2 3 4 5] (amounts (journal/events copy))))))))))
+
+(deftest opening-flushes-what-may-not-be-on-disk
+  (with-journal
+    (fn [directory]
+      (let [sync-locked! fs/sync-locked! flushed (atom [])
+            log (journal/open! directory catalog)]
+        (journal/append! log [(added 1)])
+        (journal/close! log)
+        (with-redefs [fs/sync-locked! (fn [_] (throw (ex-info "disk" {:clio/error :disk})))]
+          (is (= :disk (code-of #(journal/open! directory catalog)))))
+        (with-redefs [fs/sync-locked! (fn [lock] (swap! flushed conj (:lock/path lock)) (sync-locked! lock))]
+          (journal/close! (journal/open! directory catalog)))
+        (is (= (segments directory) @flushed))))))
+
+(deftest a-compaction-that-may-have-happened-stops-the-writer
+  (with-journal
+    (fn [directory]
+      (let [log (journal/open! directory catalog) write! store/write-edn-atomically!]
+        (journal/append! log (map added [1 2]))
+        (with-redefs [store/write-edn-atomically!
+                      (fn [path value]
+                        (write! path value)
+                        (when (str/ends-with? path "head.edn") (throw (ex-info "disk" {:clio/error :disk}))))]
+          (is (= :disk (code-of #(journal/compact! log {:through 2 :keep? (constantly false) :reason "old"})))))
+        (is (= :clio.journal/uncertain (code-of #(journal/append! log [(added 3)]))))
+        (journal/close! log)
+        (let [log (journal/open! directory catalog)]
+          (is (= 2 (:checkpoint/through (journal/checkpoint log))))
+          (journal/append! log [(added 3)])
+          (is (= [3] (amounts (journal/events log))))
+          (journal/close! log))))))
+
+(deftest compaction-keeps-the-order-between-streams
+  (let [base (str "/tmp/clio-journal-" (host/random-uuid)) a (str base "/a") b (str base "/b")
+        append (fn [log amount & causes] (first (journal/append! log [(assoc (added amount) :event/causes causes)])))
+        order #(amounts (:canonical/events (journal/canonicalize-journals %)))]
+    (try
+      (journal/create! a "a")
+      (journal/create! b "b")
+      (let [log-a (journal/open! a catalog) log-b (journal/open! b catalog)
+            a1 (append log-a 1)
+            b1 (append log-b 2 (:event/id a1))
+            ;; names an event of its own stream too, which is none of the others' business
+            a2 (append log-a 3)
+            _  (append log-a 4 (:event/id b1) (:event/id a1))
+            _  (append log-a 5)]
+        (is (= [1 2 3 4 5] (sort (order [a b]))))
+        (let [checkpoint (journal/compact! log-a {:through 4 :keep? #(= 1 (:event/seq %)) :reason "old"})]
+          ;; a2 is 2, what names b1 is 3, then there is 4
+          (is (= [[3 [(:event/id b1)]]] (:checkpoint/foreign checkpoint)))
+          (is (some? a2)))
+        (append log-a 6)
+        (is (= [1 2 6] (order [a b])) "6 came after 2, though what said so is gone")
+        (is (= :clio.canonicalize/missing-parent (code-of #(order [a]))) "so 2 has to be there")
+        (testing "after another compaction too"
+          (append log-a 7)
+          (journal/compact! log-a {:through 5 :keep? #(= 1 (:event/seq %)) :reason "old"})
+          (is (= [1 2 7] (order [b a])))
+          (is (= :clio.canonicalize/missing-parent (code-of #(order [a])))))
+        (testing "and when what named it is still there"
+          (let [b2 (append log-b 8) a7 (append log-a 9 (:event/id b2))]
+            (journal/compact! log-a {:through 7 :keep? #(contains? #{1 7} (:event/seq %)) :reason "old"})
+            (is (= (:event/id a7) (:event/id (journal/event-at log-a 7))))
+            (is (= [1 2 8 9] (order [a b])))))
+        (journal/close! log-a)
+        (journal/close! log-b))
+      (finally (fs/remove-tree! base)))))

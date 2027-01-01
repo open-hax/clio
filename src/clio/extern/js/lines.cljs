@@ -18,6 +18,7 @@
 (defn- keyword-of [^js/Map seen text]
   (or (.get seen text)
       (let [k (if (re-matches #":[a-zA-Z][\w?!*+.-]*(/[a-zA-Z][\w?!*+.-]*)?" text) (keyword (subs text 1)) (give-up!))]
+        (when (> (.-size seen) remembered) (.clear seen))
         (.set seen text k)
         k)))
 
@@ -78,7 +79,8 @@
         (set! (.-i at) (inc end))
         (or (.get seen text)
             ;; the same escapes as in JSON, which also copies it, or it would hold on to its line
-            (let [v (js/JSON.parse text)]
+            (let [_ (when (.includes text "\\/") (give-up!)) ; an escape in JSON only
+                  v (js/JSON.parse text)]
               (when (< (- end i) 200)
                 (when (> (.-size seen) remembered) (.clear seen))
                 (.set seen (copy text) v))

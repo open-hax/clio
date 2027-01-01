@@ -331,8 +331,9 @@ or to keep in memory.
 - **Batches.** `append!` makes ids, revisions, causes and schema references, and
   validates every event before it writes any, with one flush for the batch.
   `:expected/seq` refuses the batch if the journal has moved on. A write that fails
-  leaves the journal `:clio.journal/uncertain`: open it again and give the events in
-  `:clio/append-recovery` to `append-exact!`, which passes over those that arrived.
+  leaves the journal `:clio.journal/uncertain`: `close!` it, which lets go of its lock,
+  open it again, and give the `:events` of `:clio/append-recovery` to `append-exact!`,
+  which passes over those that arrived. Opening flushes what an earlier write left.
   A batch is not a transaction on disk: after a crash a first part of it may be there.
 - **Segments.** Events are in ordinary ledger files of about 64 MB. A seal beside
   each holds the SHA-256 of the bytes that were validated, so opening a journal
@@ -343,6 +344,7 @@ or to keep in memory.
   the kernel if the process dies. Do not append to segments with `ledger/append-event!`;
   a journal that finds foreign bytes stops. Any number of others, also in other processes,
   can read meanwhile with `open-reader`, which holds what was complete when it was opened.
+  After a compaction it refuses with `:clio.journal/compacted`; open another then.
   `read-snapshot` gives all of a journal as plain ledgers, and
   `canonicalize-journals` unites several journals, checkpoints included.
 - **Torn records.** An incomplete last line was never acknowledged. Opening refuses
@@ -350,8 +352,11 @@ or to keep in memory.
 - **Projections.** `advance` folds only what came after the position a projection
   was saved at, and refuses one from a history the journal no longer has.
 - **Compaction.** Writes a new generation beside the old and then switches to it in
-  one atomic step. Compacted events are gone. An event of *another* stream that names
-  a dropped event as its cause can no longer be canonicalized with this one.
+  one atomic step. Compacted events are gone. The checkpoint keeps what they named of
+  other streams, so that canonical replay still wants those events and puts what is
+  left after them. An event of *another* stream, or a later one of this stream, that
+  names a dropped event as its cause is refused there, so keep events that are named:
+  only the event at `:through` may be missing, for the one that follows it.
 - **Times.** An entry may have its own `:event/at`, for what is recorded later than
   it happened. Order is by revision, not by time.
 

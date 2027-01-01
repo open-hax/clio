@@ -460,8 +460,9 @@
   (let [target-path (absolute-path path)
         locked? (try (refuse-locked-path! target-path) false (catch :default _ true))]
     (when-not locked?
-      (let [fd (.openSync fs target-path "r+")
-            native (load-native-lock-module!)]
+      ;; first, so that without the binding no descriptor is left open
+      (let [native (load-native-lock-module!)
+            fd (.openSync fs target-path "r+")]
         (try
           (if (windows?)
             (.lockFileExSync native fd

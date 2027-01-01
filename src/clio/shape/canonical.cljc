@@ -226,13 +226,18 @@
             :else (recur (inc offset)))))))
   value)
 
+(defn- plain-word? [text] (re-matches #"[a-zA-Z][a-zA-Z0-9_-]*" text))
+
 (defn- plain-keyword?
   "Spelled so that no reader could take it for anything else."
   [value]
   (and (keyword? value)
-       (re-matches #"[a-zA-Z][a-zA-Z0-9_-]*" (name value))
-       (or (nil? (namespace value))
-           (re-matches #"[a-zA-Z][a-zA-Z0-9_-]*(\.[a-zA-Z][a-zA-Z0-9_-]*)*" (namespace value)))))
+       (plain-word? (name value))
+       (let [prefix (namespace value)]
+         (or (nil? prefix)
+             (plain-word? prefix)
+             ;; word by word: one pattern for all would recurse for each on the JVM
+             (every? plain-word? (str/split prefix #"\." -1))))))
 
 (defn- canonical-identifier
   [tag value]

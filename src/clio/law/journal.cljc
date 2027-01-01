@@ -13,6 +13,10 @@
    [:checkpoint/through [:int {:min 1}]]
    ;; the id of the event at `through`, which its successor names as a cause
    [:checkpoint/event-id schema-law/uuid-string-schema]
+   ;; [revision causes] of each event up to `through`, also if it was dropped, that
+   ;; named causes of other streams: what stays must still come after those
+   [:checkpoint/foreign [:vector [:tuple [:int {:min 1}]
+                                  [:vector {:min 1} schema-law/uuid-string-schema]]]]
    ;; of all compactions together
    [:checkpoint/dropped [:int {:min 1}]]
    [:checkpoint/at [:string {:min 1}]]

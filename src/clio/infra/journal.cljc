@@ -243,6 +243,13 @@
                      (not= file (str "generation-" generation)))]
     (fs/remove-tree! (str directory "/" file))))
 
+(defn- flush-segment!
+  "What can be read need not be on disk, after a write whose flush failed. Only the
+   last segment can have such events: nothing is written after them."
+  [{:keys [path]}]
+  (let [lock (fs/acquire-lock! path)]
+    (try (fs/sync-locked! lock) (finally (fs/release-lock! lock)))))
+
 (defn open!
   "Claim a journal for writing and verify it. At most one writer has a journal
    open; another is refused with :clio.journal/in-use. Close it with `close!`.
@@ -275,6 +282,7 @@
          (when (empty? segments)
            (fail! :clio.journal/missing-segments "Journal has no segments"
                   {:journal/directory directory :journal/generation generation}))
+         (flush-segment! (peek segments))
          (remove-other-generations! directory generation)
          {:journal/directory directory
           :journal/stream stream
@@ -285,7 +293,9 @@
           :journal/segment-bytes segment-bytes
           :journal/guard #?(:clj (Object.) :cljs nil)
           :journal/state (atom {:status :open :head head :segments segments})
-          :journal/subscribers (atom {})})
+          :journal/subscribers (atom {})
+          :journal/untold (atom nil)
+          :journal/ids (atom nil)})
        (catch #?(:clj Throwable :cljs :default) cause
          (fs/release-lock! lock)
          (throw cause))))))
@@ -297,8 +307,8 @@
    nothing on disk is changed. Verified like `open!` does, also with
    :journal/line-reader. What would write is refused with :clio.journal/read-only.
 
-   A compaction removes the files it reads from. Reading then fails, and another
-   has to be opened."
+   A compaction removes the files it reads from. Reading is then refused with
+   :clio.journal/compacted, and another has to be opened."
   ([directory] (open-reader directory {}))
   ([directory {:journal/keys [line-reader] :or {line-reader (constantly edn/read-one)} :as options}]
    (let [{:journal/keys [stream generation checkpoint] :as head} (read-head directory)
@@ -344,11 +354,13 @@
   [journal]
   (get-in (state journal) [:head :journal/checkpoint]))
 
+(defn- position-in [{:keys [head segments]}]
+  (law/end (:journal/checkpoint head) (segment-end (peek segments))))
+
 (defn position
   "`{:seq :id}` of the latest event; `:seq` is 0 before the first."
   [journal]
-  (let [{:keys [head segments]} (state journal)]
-    (law/end (:journal/checkpoint head) (segment-end (peek segments)))))
+  (position-in (state journal)))
 
 (defn event-count
   "How many events the journal still has."
@@ -396,16 +408,30 @@
           (recur low (dec middle))))
       (nth index low))))
 
+(defn- read-captured
+  "Lines of a segment as the journal knew it, unless a compaction replaced it."
+  [directory head path offset size]
+  (try
+    (fs/read-lines path offset size)
+    (catch #?(:clj Exception :cljs :default) cause
+      (if (and (fs/missing-path-error? cause) (not= head (read-head directory)))
+        (throw (ex-info "Journal was compacted while it was read; read it anew"
+                        {:clio/error :clio.journal/compacted :journal/directory directory}
+                        cause))
+        (throw cause)))))
+
 (defn- reduce-segment
   "Folds `f` of state, event and line; `reduced` when `f` is."
-  [read-line through f init {:keys [path index bytes]} from to size]
-  (let [[start offset] (block index from)
+  [read-line read-lines through f init {:keys [path index bytes] last-seq :to} from to size]
+  (let [;; the file may have gone on since
+        to (min to last-seq)
+        [start offset] (block index from)
         ;; where nothing is missing, lines can be counted instead of read
         skipped (if (> start through) (max 0 (- from start)) 0)]
     (loop [result init offset offset skipped skipped]
       (if (>= offset bytes)
         result
-        (let [{:lines/keys [text end]} (fs/read-lines path offset size)
+        (let [{:lines/keys [text end]} (read-lines path offset size)
               lines (str/split (subs text 0 (dec (count text))) #"\n" -1)
               result (reduce
                       (fn [result line]
@@ -422,14 +448,15 @@
             (recur result end (max 0 (- skipped (count lines))))))))))
 
 (defn- reduce-lines
-  [{:journal/keys [read-line]} {:keys [head segments]} f init from to size]
-  (let [through (get-in head [:journal/checkpoint :checkpoint/through] 0)]
+  [{:journal/keys [read-line directory]} {:keys [head segments]} f init from to size]
+  (let [through (get-in head [:journal/checkpoint :checkpoint/through] 0)
+        read-lines (partial read-captured directory head)]
     (unreduced
      (reduce
       (fn [result segment]
         (if (and (:from segment) (<= from (:to segment)) (<= (:from segment) to))
           ;; a reduced value stops the fold over segments as well
-          (reduce-segment read-line through f result segment from to size)
+          (reduce-segment read-line read-lines through f result segment from to size)
           result))
       init
       segments))))
@@ -451,10 +478,13 @@
   ([journal] (events journal {}))
   ([journal range] (reduce-events journal conj [] range)))
 
+(defn- event-in [journal state seq]
+  (reduce-lines journal state (fn [_ event _] (reduced event)) nil seq seq 32768))
+
 (defn event-at
   "The event at a revision, or nil if there is none or it was compacted."
   [journal seq]
-  (reduce-lines journal (state journal) (fn [_ event _] (reduced event)) nil seq seq 32768))
+  (event-in journal (state journal) seq))
 
 ;; --- projections --------------------------------------------------------------
 
@@ -462,16 +492,20 @@
   "Where a projection is before its first event."
   {:projection/seq 0 :projection/event-id nil})
 
-(defn known-position?
-  "Whether a projection saved at `:projection/seq` and `:projection/event-id` can go
-   on from there: that event is in the journal and nothing after it was dropped."
-  [journal {seq :projection/seq id :projection/event-id}]
-  (let [{:checkpoint/keys [through event-id]} (checkpoint journal)]
+(defn- known-in?
+  [journal state {seq :projection/seq id :projection/event-id}]
+  (let [{:checkpoint/keys [through event-id]} (get-in state [:head :journal/checkpoint])]
     (cond
       (= seq 0) (nil? through)
       (= seq through) (= id event-id)
       (and through (< seq through)) false
-      :else (= id (:event/id (event-at journal seq))))))
+      :else (= id (:event/id (event-in journal state seq))))))
+
+(defn known-position?
+  "Whether a projection saved at `:projection/seq` and `:projection/event-id` can go
+   on from there: that event is in the journal and nothing after it was dropped."
+  [journal projection]
+  (known-in? journal (state journal) projection))
 
 (defn advance
   "Bring a projection up to date. `projection` has :projection/state and the position
@@ -479,36 +513,61 @@
    Refused when the projection is from a history this journal no longer has: then it
    has to be built again, from `unprojected`."
   [journal projection apply-event]
-  (let [{from :projection/seq} projection]
-    (when-not (or (= 0 from) (known-position? journal projection))
+  ;; all from one state: a compaction in between would drop events unnoticed
+  (let [{from :projection/seq} projection
+        state (state journal)]
+    (when-not (or (= 0 from) (known-in? journal state projection))
       (fail! :clio.journal/unknown-position
              "Projection cannot go on from its position; build it again"
              (select-keys projection [:projection/seq :projection/event-id])))
-    (let [{:keys [seq id]} (position journal)]
+    (let [{:keys [seq id]} (position-in state)]
       {:projection/seq seq
        :projection/event-id id
-       :projection/state (reduce-events journal apply-event (:projection/state projection)
-                                        {:from (inc from) :to seq})})))
+       :projection/state (reduce-lines journal state
+                                       (fn [result event _] (apply-event result event))
+                                       (:projection/state projection)
+                                       (inc from) seq chunk-bytes)})))
 
 ;; --- appending ----------------------------------------------------------------
 
 (defn subscribe!
-  "Call `f` with each batch of events once it is durable, in order. Returns a
-   function that ends the subscription."
+  "Call `f` with each batch of events once it is durable, in order. A batch that a
+   subscriber appends is told after the present one, to all. Returns a function that
+   ends the subscription."
   [journal f]
   (let [id (host/random-uuid)]
     (swap! (:journal/subscribers journal) assoc id f)
     (fn [] (swap! (:journal/subscribers journal) dissoc id) nil)))
 
+(defn- tell-batch!
+  "Returns what went wrong."
+  [journal events]
+  (into []
+        (keep (fn [f]
+                (try (f events) nil
+                     (catch #?(:clj Exception :cljs :default) cause cause))))
+        (vals @(:journal/subscribers journal))))
+
+(defn- tell-untold!
+  [journal]
+  (let [untold (:journal/untold journal)]
+    (try
+      (loop [failures []]
+        (if-let [batch (first @untold)]
+          (do (swap! untold subvec 1)
+              (recur (into failures (tell-batch! journal batch))))
+          failures))
+      (finally (reset! untold nil)))))
+
 (defn- tell-subscribers!
   "Each of them, even if one fails. The events are in the journal by now, so that
-   is not a failed append, and is reported as something else."
+   is not a failed append, and is reported as something else. When a subscriber
+   appends, its batch waits here for the append that it was told of."
   [journal events]
-  (let [failures (into []
-                       (keep (fn [f]
-                               (try (f events) nil
-                                    (catch #?(:clj Exception :cljs :default) cause cause))))
-                       (vals @(:journal/subscribers journal)))]
+  (let [untold (:journal/untold journal)
+        telling? (some? @untold)
+        _ (swap! untold (fnil conj []) events)
+        failures (when-not telling? (tell-untold! journal))]
     (when (seq failures)
       (throw (ex-info "A subscriber failed on events that were appended"
                       {:clio/error :clio.journal/subscriber-failed
@@ -598,6 +657,7 @@
    (exclusively
     journal
     (fn []
+      (reset! (:journal/ids journal) nil)
       (let [start (position journal)]
         (when (and expected (not= expected (:seq start)))
           (fail! :clio.journal/conflict "Journal has moved on"
@@ -611,9 +671,25 @@
                           [[] start]
                           entries))))))))
 
+(defn- refuse-known-ids!
+  "An id is for one event. Asks for all ids of the journal, which are remembered
+   until the next `append!`, as a copy is made in many batches. Returns them with
+   those of `events`."
+  [journal events]
+  (let [ids (or @(:journal/ids journal)
+                (reduce-events journal (fn [ids event] (conj ids (:event/id event))) #{}))]
+    (reduce (fn [ids {:event/keys [id] :as event}]
+              (when (contains? ids id)
+                (fail! :clio.ledger/id-collision "Journal already has another event with this id"
+                       {:event/id id :new event}))
+              (conj ids id))
+            ids
+            events)))
+
 (defn append-exact!
   "Append complete events as they are: to retry a failed append, or to copy a
    journal. Those already present are passed over, and refused if they differ.
+   New ones are refused if their id is taken, for which the journal is read.
    Returns the events that were added."
   [journal candidates]
   (writable! journal)
@@ -638,9 +714,40 @@
                  (law/after event))
                (position journal)
                new)
-       (commit! journal (vec new))))))
+       (when (seq new)
+         (let [ids (refuse-known-ids! journal new)]
+           (reset! (:journal/ids journal) nil)
+           (commit! journal (vec new))
+           ;; unless a subscriber has appended
+           (when (= (:event/seq (last new)) (:seq (position journal)))
+             (reset! (:journal/ids journal) ids))))
+       (vec new)))))
 
 ;; --- compacting ---------------------------------------------------------------
+
+(defn- foreign-causes
+  "[revision causes] of the events up to `through` that name events of other streams,
+   beyond those the previous checkpoint has."
+  [journal state previous through]
+  (let [start {:before (if previous (law/end previous law/origin) law/origin) :named []}
+        from (inc (:seq (:before start)))
+        scan (fn [f init from] (reduce-lines journal state (fn [result event _] (f result event))
+                                             init from through chunk-bytes))
+        ;; the event before it is always named, and is of this stream
+        named (:named (scan (fn [{:keys [before] :as result} {:event/keys [seq causes] :as event}]
+                              (let [others (into [] (remove #{(:id before)}) causes)]
+                                (cond-> (assoc result :before (law/after event))
+                                  (pos? (count others)) (update :named conj [seq others]))))
+                            start from))
+        wanted (into #{} (mapcat second) named)
+        own (if (empty? wanted)
+              #{}
+              (scan (fn [own {:event/keys [id]}] (cond-> own (contains? wanted id) (conj id))) #{} 1))]
+    (into (:checkpoint/foreign previous [])
+          (keep (fn [[seq causes]]
+                  (let [foreign (into [] (remove own) causes)]
+                    (when-not (empty? foreign) [seq foreign]))))
+          named)))
 
 (defn- write-retained!
   "The events that stay of `segments`, in new segments. Lines are copied as they
@@ -718,6 +825,7 @@
              [old rest] (split-with #(and (:from %) (<= (:from %) through)) segments)
              checkpoint {:checkpoint/through through
                          :checkpoint/event-id through-id
+                         :checkpoint/foreign (foreign-causes journal state previous through)
                          :checkpoint/dropped (:checkpoint/dropped previous 0)
                          :checkpoint/at (host/now-iso)
                          :checkpoint/reason reason}
@@ -743,7 +851,12 @@
                       {:journal/head head}))
              ;; links are entries of the folder like any other
              (fs/sync-directory! folder)
-             (store/write-edn-atomically! (head-path directory) head)
+             (try
+               (store/write-edn-atomically! (head-path directory) head)
+               (catch #?(:clj Exception :cljs :default) cause
+                 ;; which of the two generations the journal has now is unknown
+                 (swap! (:journal/state journal) assoc :status :uncertain :cause cause)
+                 (throw cause)))
              (swap! (:journal/state journal) assoc :head head :segments kept)
              (remove-other-generations! directory generation)
              checkpoint)))))))

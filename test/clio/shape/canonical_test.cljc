@@ -1,5 +1,6 @@
 (ns clio.shape.canonical-test
   (:require [clio.shape.canonical :as canonical]
+            [clojure.string :as str]
             [clio.shape.edn :as edn]
             #?(:clj [clio.extern.jvm.crypto :as crypto]
                :cljs [clio.extern.js.crypto :as crypto])
@@ -201,3 +202,7 @@
     (is (= (outcome canonical/canonical-form value)
            (outcome canonical/check-portable! value))
         (str (type scalar)))))
+
+(deftest a-namespace-of-many-words-is-read-word-by-word
+  (let [words (str/join "." (repeat 50000 "a"))]
+    (is (= [:keyword words "b"] (canonical/canonical-form (keyword words "b"))))))

@@ -30,14 +30,28 @@
 
 (defn- compacted-parent?
   "Whether the checkpoint of an event's own stream accounts for a missing parent:
-   the event is from before it, or the parent is the event it was made at."
+   the event is from before it, or the parent is the event it was made at. Parents
+   in other streams are in the checkpoint, and `verify-foreign-parents!` wants them."
   [checkpoints event parent]
   (when-let [checkpoint (get checkpoints (:event/stream event))]
     (or (<= (:event/seq event) (:checkpoint/through checkpoint))
         (= parent (:checkpoint/event-id checkpoint)))))
 
+(defn- verify-foreign-parents!
+  "What compacted history named of other streams has to be there, also where the
+   event that named it is gone: the order of what is left depends on it."
+  [by-id checkpoints]
+  (doseq [[stream {:checkpoint/keys [foreign]}] checkpoints
+          [seq parents] foreign
+          parent parents]
+    (when-not (contains? by-id parent)
+      (fail! :clio.canonicalize/missing-parent
+             "Compacted history references a causal parent absent from the ledger union"
+             {:event/stream stream :event/seq seq :missing/event-id parent}))))
+
 (defn- verify-parents!
   [by-id checkpoints]
+  (verify-foreign-parents! by-id checkpoints)
   (doseq [[id event] by-id
           parent (:event/causes event)]
     (when-not (or (contains? by-id parent)
@@ -118,14 +132,34 @@
              (filter #(contains? checkpoints (:event/stream %)))
              (group-by :event/stream))))
 
+(defn- inherited-parents
+  "{event-id foreign-ids}: what dropped events came after, the next event that is
+   left of their stream comes after too."
+  [by-id checkpoints]
+  (let [streams (group-by :event/stream (vals by-id))]
+    (reduce
+     (fn [inherited [stream {:checkpoint/keys [foreign]}]]
+       (loop [inherited inherited
+              left (sort-by :event/seq (get streams stream))
+              foreign (sort-by first foreign)]
+         (if-let [[seq parents] (first foreign)]
+           (let [left (drop-while #(< (:event/seq %) seq) left)]
+             (if-let [event (first left)]
+               (recur (update inherited (:event/id event) (fnil into #{}) parents) left (rest foreign))
+               inherited))
+           inherited)))
+     {}
+     checkpoints)))
+
 (defn- graph
   [by-id checkpoints]
   (let [neighbours (stream-neighbours by-id checkpoints)
+        inherited (inherited-parents by-id checkpoints)
         parents (into {}
                       (map (fn [[id event]]
                              [id (into (if-let [previous (get neighbours id)] #{previous} #{})
                                        (filter #(contains? by-id %))
-                                       (:event/causes event))]))
+                                       (concat (get inherited id) (:event/causes event)))]))
                       by-id)
         children
         (reduce-kv
