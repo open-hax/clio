@@ -1,5 +1,6 @@
 (ns clio.domain.canonicalize
-  (:require [clio.domain.schema :as schema]))
+  (:require [clio.domain.schema :as schema]
+            [clio.law.journal :as journal-law]))
 
 (defn- fail!
   [type message data]
@@ -7,30 +8,40 @@
 
 (defn- validate-and-dedupe
   [revisions events]
-  (vals
-   (reduce
-    (fn [by-id event]
-      (schema/validate-event! revisions event)
-      (let [id (:event/id event)]
-        (if-let [old (get by-id id)]
-          (if (= old event)
-            by-id
-            (fail! :clio.canonicalize/id-collision
-                   "The same event id has different contents"
-                   {:event/id id :first old :second event}))
-          (assoc by-id id event))))
-    {}
-    events)))
+  (let [check! (schema/event-checker revisions)]
+    (vals
+     (reduce
+      (fn [by-id event]
+        (check! event)
+        (let [id (:event/id event)]
+          (if-let [old (get by-id id)]
+            (if (= old event)
+              by-id
+              (fail! :clio.canonicalize/id-collision
+                     "The same event id has different contents"
+                     {:event/id id :first old :second event}))
+            (assoc by-id id event))))
+      {}
+      events))))
 
 (defn- event-by-id
   [events]
   (into {} (map (juxt :event/id identity)) events))
 
+(defn- compacted-parent?
+  "Whether the checkpoint of an event's own stream accounts for a missing parent:
+   the event is from before it, or the parent is the event it was made at."
+  [checkpoints event parent]
+  (when-let [checkpoint (get checkpoints (:event/stream event))]
+    (or (<= (:event/seq event) (:checkpoint/through checkpoint))
+        (= parent (:checkpoint/event-id checkpoint)))))
+
 (defn- verify-parents!
-  [by-id]
+  [by-id checkpoints]
   (doseq [[id event] by-id
           parent (:event/causes event)]
-    (when-not (contains? by-id parent)
+    (when-not (or (contains? by-id parent)
+                  (compacted-parent? checkpoints event parent))
       (fail! :clio.canonicalize/missing-parent
              "Event references a causal parent absent from the ledger union"
              {:event/id id :missing/event-id parent})))
@@ -48,7 +59,23 @@
               :event/ids (mapv :event/id slot-events)})))
   events)
 
-(defn- verify-stream-history!
+(defn- verify-compacted-history!
+  "A stream with a checkpoint: gaps only before it, complete from there on."
+  [stream checkpoint ordered]
+  (reduce
+   (fn [before event]
+     (when-let [{:journal/keys [problem] :as broken}
+                (journal-law/continuation stream checkpoint before event)]
+       (fail! (if (= problem :clio.journal/predecessor-not-causal)
+                :clio.canonicalize/stream-predecessor-not-causal
+                :clio.canonicalize/stream-gap)
+              "A compacted stream must be complete after its checkpoint"
+              (assoc broken :event/stream stream :stream/checkpoint checkpoint)))
+     (journal-law/after event))
+   journal-law/origin
+   ordered))
+
+(defn- verify-complete-history!
   [events]
   (doseq [[stream stream-events] (group-by :event/stream events)]
     (let [ordered (sort-by :event/seq stream-events)]
@@ -69,10 +96,36 @@
                   :event/id (:event/id event)})))))
   events)
 
+(defn- verify-stream-history!
+  [events checkpoints]
+  (let [compacted? #(contains? checkpoints (:event/stream %))]
+    (verify-complete-history! (remove compacted? events))
+    (doseq [[stream stream-events] (group-by :event/stream (filter compacted? events))]
+      (verify-compacted-history! stream (get checkpoints stream)
+                                 (sort-by :event/seq stream-events))))
+  events)
+
+(defn- stream-neighbours
+  "{event-id id-before-it} in streams whose own causal chain has compacted gaps."
+  [by-id checkpoints]
+  (into {}
+        (mapcat (fn [[_ events]]
+                  (->> (sort-by :event/seq events)
+                       (map :event/id)
+                       (partition 2 1)
+                       (map (fn [[previous id]] [id previous])))))
+        (->> (vals by-id)
+             (filter #(contains? checkpoints (:event/stream %)))
+             (group-by :event/stream))))
+
 (defn- graph
-  [by-id]
-  (let [parents (into {}
-                      (map (fn [[id event]] [id (set (:event/causes event))]))
+  [by-id checkpoints]
+  (let [neighbours (stream-neighbours by-id checkpoints)
+        parents (into {}
+                      (map (fn [[id event]]
+                             [id (into (if-let [previous (get neighbours id)] #{previous} #{})
+                                       (filter #(contains? by-id %))
+                                       (:event/causes event))]))
                       by-id)
         children
         (reduce-kv
@@ -138,17 +191,21 @@
    UUIDs, absent causal parents, competing stream revisions, stream gaps, broken
    predecessor causality, and graph cycles are refused. Concurrent events in
    different streams remain unordered by the graph; a stable tie-break is used
-   only to produce deterministic replay material."
-  [revisions ledgers]
-  (let [events (validate-and-dedupe revisions (mapcat identity ledgers))
-        by-id (-> events
-                  verify-stream-slots!
-                  verify-stream-history!
-                  event-by-id
-                  verify-parents!)
-        dag (graph by-id)
-        order (topo-order by-id dag)]
-    {:canonical/events (mapv by-id order)
-     :canonical/event-ids order
-     :canonical/by-id by-id
-     :canonical/graph dag}))
+   only to produce deterministic replay material.
+
+   `checkpoints` is {stream checkpoint} for streams whose older history was
+   compacted (see clio.law.journal). Without one, a stream must be complete."
+  ([revisions ledgers] (canonicalize revisions ledgers {}))
+  ([revisions ledgers checkpoints]
+   (let [events (validate-and-dedupe revisions (mapcat identity ledgers))
+         by-id (-> events
+                   verify-stream-slots!
+                   (verify-stream-history! checkpoints)
+                   event-by-id
+                   (verify-parents! checkpoints))
+         dag (graph by-id checkpoints)
+         order (topo-order by-id dag)]
+     {:canonical/events (mapv by-id order)
+      :canonical/event-ids order
+      :canonical/by-id by-id
+      :canonical/graph dag})))

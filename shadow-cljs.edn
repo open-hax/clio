@@ -6,5 +6,4 @@
  :builds
  {:test {:target :node-test
          :output-to "target/test.cjs"
-         :ns-regexp "-test$"
-         :autorun true}}}
+         :ns-regexp "-test$"}}}

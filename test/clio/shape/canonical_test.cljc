@@ -184,3 +184,20 @@
        (is (= (canonical/canonical-edn #inst "2026-10-12T00:00:00.001Z")
               (canonical/canonical-edn coarse))
            "A millisecond-precise Timestamp keeps the standard #inst preimage"))))
+
+(defn- outcome
+  [f value]
+  (try (f value) :portable
+       (catch #?(:clj Exception :cljs :default) cause [(ex-message cause) (pr-str (ex-data cause))])))
+
+(deftest checking-a-value-refuses-what-its-canonical-form-refuses
+  (doseq [scalar [nil true 1 -0.0 1.5 1e300 ##Inf ##NaN 9007199254740993 "" "text" "é\uD83D\uDE00"
+                  "\uD83D" "\uDE00\uD83D" :a :a.b/c :a/b.c (keyword "a b") (keyword "1a") (keyword "a" "")
+                  (keyword "") (keyword "a/b" "c") (keyword "nil") (keyword "a." "b")
+                  (symbol "nil") (symbol "a b") 'a/b
+                  #uuid "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+                  #inst "2026-09-11T00:00:00.000Z" #inst "1200-09-11T00:00:00.000Z" identity]
+          value [scalar [1 scalar] (set [1 scalar]) {:a scalar} {scalar 1} (list [#{{:a [scalar]}}])]]
+    (is (= (outcome canonical/canonical-form value)
+           (outcome canonical/check-portable! value))
+        (str (type scalar)))))

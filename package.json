@@ -23,7 +23,7 @@
     "test:jvm": "clojure -M:test",
     "test:bb": "bb test/run.bb",
     "test:nbb": "nbb -cp test:scripts test/run.nbb",
-    "test:shadow": "pnpm exec shadow-cljs compile test",
+    "test:shadow": "pnpm exec shadow-cljs compile test && node target/test.cjs",
     "lint": "pnpm run lint:kondo",
     "lint:kondo": "clj-kondo --lint src test bin scripts && bb scripts/lint_extern_boundary.bb",
     "clean": "rm -rf target .nbb"

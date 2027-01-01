@@ -59,9 +59,11 @@
    {}
    catalogs))
 
+(def ^:private valid-bootstrap? (m/validator bootstrap-schema))
+
 (defn validate-bootstrap!
   [event]
-  (when-not (m/validate bootstrap-schema event)
+  (when-not (valid-bootstrap? event)
     (throw
      (ex-info "Event does not contain a readable schema bootstrap"
               {:clio/error :clio.schema/invalid-bootstrap
@@ -69,19 +71,26 @@
                :event event})))
   event)
 
+(defn event-form-checker
+  "Compile one historical event contract. The catalog is supplied as Malli's
+   registry, so qualified schema references inside an event contract resolve
+   against the same revision that supplied the event schema. Returns a function
+   that returns a valid event and throws for any other."
+  [catalog schema-id]
+  (let [registry (mr/composite-registry m/default-registry catalog)
+        compiled (m/schema (get catalog schema-id) {:registry registry})
+        valid? (m/validator compiled)]
+    (fn [event]
+      (when-not (valid? event)
+        (throw
+         (ex-info "Event does not match its historical Malli schema"
+                  {:clio/error :clio.schema/invalid-event
+                   :schema/id schema-id
+                   :explain (m/explain compiled event)
+                   :event event})))
+      event)))
+
 (defn validate-event-form!
-  "Validate a complete event against a historical catalog. The catalog is
-   supplied as Malli's registry, so qualified schema references inside an event
-   contract resolve against the same revision that supplied the event schema."
+  "Validate a complete event against a historical catalog."
   [catalog schema-id event]
-  (let [schema-form (get catalog schema-id)
-        registry (mr/composite-registry m/default-registry catalog)
-        compiled (m/schema schema-form {:registry registry})]
-    (when-not (m/validate compiled event)
-      (throw
-       (ex-info "Event does not match its historical Malli schema"
-                {:clio/error :clio.schema/invalid-event
-                 :schema/id schema-id
-                 :explain (m/explain compiled event)
-                 :event event}))))
-  event)
+  ((event-form-checker catalog schema-id) event))
