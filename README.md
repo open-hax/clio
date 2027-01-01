@@ -341,7 +341,9 @@ or to keep in memory.
   replace both. Deleting them only costs the time to validate again.
 - **One writer.** `writer.lock` is held while the journal is open, and released by
   the kernel if the process dies. Do not append to segments with `ledger/append-event!`;
-  a journal that finds foreign bytes stops. Others can read with `read-snapshot`, and
+  a journal that finds foreign bytes stops. Any number of others, also in other processes,
+  can read meanwhile with `open-reader`, which holds what was complete when it was opened.
+  `read-snapshot` gives all of a journal as plain ledgers, and
   `canonicalize-journals` unites several journals, checkpoints included.
 - **Torn records.** An incomplete last line was never acknowledged. Opening refuses
   it, or with `{:journal/torn-tail :set-aside}` moves it to a file of its own.

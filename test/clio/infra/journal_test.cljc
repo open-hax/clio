@@ -123,6 +123,48 @@
       (is (= :clio.journal/already-exists (code-of #(journal/create! directory "counter:a"))))
       (is (= :clio.journal/missing (code-of #(journal/open! (str directory "-no") catalog)))))))
 
+(deftest reading-beside-the-writer
+  (with-journal
+    (fn [directory]
+      (let [log (journal/open! directory catalog {:journal/segment-bytes 20000})]
+        (try
+          (is (= {:seq 0 :id nil} (journal/position (journal/open-reader directory))))
+          (doseq [batch (partition-all 50 (range 1 201))] (journal/append! log (mapv added batch)))
+          (let [reader (journal/open-reader directory)]
+            (is (= (journal/position log) (journal/position reader)))
+            (is (= (journal/events log) (journal/events reader)))
+            (let [sizes (journal/segment-sizes directory)]
+              (is (= (count (segments directory)) (count sizes)))
+              (is (= 1 (:from (first sizes))))
+              (is (= (reduce + (map fs/file-size (segments directory))) (reduce + (map :bytes sizes)))))
+            (journal/append! log [(added 201)])
+            (is (= {:seq 200} (select-keys (journal/position reader) [:seq])))
+            (testing "holds what there was"
+              (is (= (range 1 201) (amounts (journal/events reader))))
+              (is (nil? (journal/event-at reader 201))))
+            (testing "can't write"
+              (doseq [f [#(journal/append! reader [(added 1)]) #(journal/append-exact! reader [])
+                         #(journal/seal! reader) #(journal/compact! reader {:through 10 :keep? (constantly false) :reason "test"})]]
+                (is (= :clio.journal/read-only (code-of f)))))
+            (let [before (files directory)]
+              (journal/close! (journal/open-reader directory))
+              (journal/close! reader)
+              (is (= before (files directory)) "and leaves no files"))
+            (is (= :clio.journal/closed (code-of #(journal/events reader))))
+            (is (= 1 (count (journal/append! log [(added 202)]))) "nor takes the lock away"))
+          (testing "a record that is being written"
+            (let [path (last (segments directory)) text (fs/read-text path)]
+              (fs/write-text! path (str text "{:event/id"))
+              (is (= 202 (:seq (journal/position (journal/open-reader directory)))))
+              (is (= (str text "{:event/id") (fs/read-text path)))
+              (fs/write-text! path text)))
+          (testing "after a compaction"
+            (journal/compact! log {:through 100 :keep? (constantly false) :reason "test"})
+            (let [reader (journal/open-reader directory)]
+              (is (= (journal/checkpoint log) (journal/checkpoint reader)))
+              (is (= (range 101 203) (amounts (journal/events reader))))))
+          (finally (journal/close! log)))))))
+
 (deftest damage-is-refused
   (with-journal
     (fn [directory]

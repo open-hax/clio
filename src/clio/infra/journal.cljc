@@ -169,8 +169,12 @@
   [{:keys [path bytes]} last? torn-tail]
   (let [size (fs/file-size path)]
     (when (> size bytes)
-      (if (and last? (= :set-aside torn-tail))
+      (cond
+        ;; for a reader, a writer may be at it right now
+        (and last? (= :leave torn-tail)) nil
+        (and last? (= :set-aside torn-tail))
         (fs/set-aside-tail! path bytes (str path ".torn-" (host/random-uuid)))
+        :else
         (fail! :clio.journal/torn-tail
                "Journal segment ends with an incomplete record"
                {:path path :complete/bytes bytes :actual/bytes size})))))
@@ -189,6 +193,15 @@
      paths)))
 
 ;; --- opening ------------------------------------------------------------------
+
+(defn segment-sizes
+  "How large a journal is without opening it: {:from :bytes} of each segment, in
+   order, where `:from` is the revision its name gives. Nothing is verified."
+  [directory]
+  (mapv (fn [path]
+          {:from (parse-long (str/replace (re-find #"\d{15}(?=\.edn$)" path) #"^0+(?=\d)" ""))
+           :bytes (fs/file-size path)})
+        (segment-paths directory (:journal/generation (read-head directory)))))
 
 (defn- exclusively
   "One change at a time. JavaScript has no other kind."
@@ -277,6 +290,44 @@
          (fs/release-lock! lock)
          (throw cause))))))
 
+(defn open-reader
+  "A journal to read from, whether or not a writer has it open, also in another
+   process. It holds what was complete when it was opened and never more: open
+   another to see what came later. A record still being written is left out, and
+   nothing on disk is changed. Verified like `open!` does, also with
+   :journal/line-reader. What would write is refused with :clio.journal/read-only.
+
+   A compaction removes the files it reads from. Reading then fails, and another
+   has to be opened."
+  ([directory] (open-reader directory {}))
+  ([directory {:journal/keys [line-reader] :or {line-reader (constantly edn/read-one)} :as options}]
+   (let [{:journal/keys [stream generation checkpoint] :as head} (read-head directory)
+         read-line (line-reader)
+         segments (try
+                    (load-segments {:stream stream :checkpoint checkpoint :read-line read-line
+                                    :check! (schema/event-checker
+                                             (store/load-revisions (schema-path directory)))}
+                                   (segment-paths directory generation)
+                                   :leave)
+                    (catch #?(:clj Exception :cljs :default) cause
+                      ;; compacted meanwhile
+                      (if (= head (read-head directory)) (throw cause) nil)))]
+     (cond
+       (nil? segments) (open-reader directory options)
+       (empty? segments) (fail! :clio.journal/missing-segments "Journal has no segments"
+                                {:journal/directory directory :journal/generation generation})
+       :else {:journal/directory directory
+              :journal/stream stream
+              :journal/read-line read-line
+              :journal/guard #?(:clj (Object.) :cljs nil)
+              :journal/state (atom {:status :open :head head :segments segments})
+              :journal/subscribers (atom {})}))))
+
+(defn- writable!
+  [{:journal/keys [lock directory]}]
+  (when-not lock
+    (fail! :clio.journal/read-only "Journal was opened for reading" {:journal/directory directory})))
+
 (defn- state
   [{:journal/keys [state directory]}]
   (let [{:keys [status cause] :as state} @state]
@@ -308,6 +359,7 @@
   "Record that everything up to now is verified, so that after a crash only what
    came later has to be. `close!` does this too."
   [journal]
+  (writable! journal)
   (exclusively
    journal
    (fn []
@@ -325,10 +377,10 @@
      (let [{:keys [status]} @(:journal/state journal)]
        (when-not (= :closed status)
          (try
-           (when (= :open status) (seal! journal))
+           (when (and (= :open status) (:journal/lock journal)) (seal! journal))
            (finally
              (swap! (:journal/state journal) assoc :status :closed)
-             (fs/release-lock! (:journal/lock journal)))))
+             (some-> (:journal/lock journal) fs/release-lock!))))
        nil))))
 
 ;; --- reading ------------------------------------------------------------------
@@ -542,6 +594,7 @@
    that is the latest revision: nothing came in since the caller looked."
   ([journal entries] (append! journal entries {}))
   ([journal entries {expected :expected/seq}]
+   (writable! journal)
    (exclusively
     journal
     (fn []
@@ -563,6 +616,7 @@
    journal. Those already present are passed over, and refused if they differ.
    Returns the events that were added."
   [journal candidates]
+  (writable! journal)
   (exclusively
    journal
    (fn []
@@ -641,6 +695,7 @@
    crash leaves either the old history or the new. Dropped events are gone: keep a
    copy of the journal first if they may be wanted."
   [journal {:keys [through keep? reason]}]
+  (writable! journal)
   (exclusively
    journal
    (fn []
@@ -698,7 +753,7 @@
 (defn read-snapshot
   "What a journal holds, for a reader that is not its writer, as {:journal/head
    :journal/ledgers}. Waits for a write in progress. All in memory: to follow a
-   large journal, open it and use `reduce-events`."
+   large journal, use `open-reader` and `reduce-events`."
   [directory]
   (loop [attempts 5]
     (let [{:journal/keys [generation] :as head} (read-head directory)
