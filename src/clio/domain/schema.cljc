@@ -306,35 +306,54 @@
        :schema/id id
        :schema/form (get-in revision [:schema/catalog id])})))
 
+(defn- check-canonical!
+  "A Malli event schema can admit values canonical-form has no portable encoding
+   for; catching that here means an uncomputable event never reaches the ledger,
+   instead of committing and only discovering the problem the first time
+   infra.projection hashes it."
+  [event]
+  (try
+    (canonical/check-portable! event)
+    (catch #?(:clj Exception :cljs :default) cause
+      (fail! :clio.schema/non-canonical-event
+             "Event data contains a value with no portable canonical encoding"
+             {:event event :cause (ex-message cause)})))
+  event)
+
+(defn- check-type!
+  [schema-id event]
+  (when-not (= schema-id (:event/type event))
+    (fail! :clio.schema/type-mismatch
+           "Event type must equal its schema id"
+           {:event/type (:event/type event)
+            :schema/id schema-id})))
+
+(defn event-checker
+  "`validate-event!` for many events: each historical contract is resolved and
+   compiled once. Returns a function that returns an admissible event and throws
+   for any other."
+  [revisions]
+  (let [contracts (atom {})]
+    (fn [event]
+      (schema-law/validate-bootstrap! event)
+      (when-not (event-law/event-identity-valid? event)
+        (fail! :clio.schema/invalid-identity
+               "Event identity, stream sequence, or causal ids are invalid"
+               {:event event}))
+      (let [reference (:event/schema event)
+            check-form! (or (get @contracts reference)
+                            (let [{:keys [revision] :schema/keys [id]}
+                                  (resolve-event-schema revisions event)
+                                  check! (schema-law/event-form-checker
+                                          (:schema/catalog revision) id)]
+                              (swap! contracts assoc reference check!)
+                              check!))]
+        (check-type! (:schema/id reference) event)
+        (check-form! event)
+        (check-canonical! event)))))
+
 (defn validate-event!
   "Resolve an event's historical contract, then apply the laws that decide
    whether this event is admissible."
   [revisions event]
-  (schema-law/validate-bootstrap! event)
-  (when-not (event-law/event-identity-valid? event)
-    (fail! :clio.schema/invalid-identity
-           "Event identity, stream sequence, or causal ids are invalid"
-           {:event event}))
-  (let [resolved (resolve-event-schema revisions event)
-        schema-id (:schema/id resolved)
-        revision (:revision resolved)]
-    (when-not (= schema-id (:event/type event))
-      (fail! :clio.schema/type-mismatch
-             "Event type must equal its schema id"
-             {:event/type (:event/type event)
-              :schema/id schema-id}))
-    (schema-law/validate-event-form!
-     (:schema/catalog revision)
-     schema-id
-     event)
-    ;; A Malli event schema can admit values canonical-form has no portable
-    ;; encoding for (:uuid, :inst, :any, ...); catching that here means an
-    ;; uncomputable event never reaches the ledger, instead of committing and
-    ;; only discovering the problem the first time infra.projection hashes it.
-    (try
-      (canonical/canonical-form event)
-      (catch #?(:clj Exception :cljs :default) cause
-        (fail! :clio.schema/non-canonical-event
-               "Event data contains a value with no portable canonical encoding"
-               {:event event :cause (ex-message cause)}))))
-  event)
+  ((event-checker revisions) event))

@@ -198,12 +198,18 @@
   (throw (ex-info "Canonical strings and identifiers must contain only Unicode scalars; unpaired UTF-16 surrogates are not portable"
                   {:clio/error :clio.canonical/invalid-unicode :offset offset})))
 
+(def ^:private surrogate
+  "Finds a surrogate that might stand alone. JavaScript matches code units, so
+   also those of a valid pair, which `scalar-string!` then looks at; the JVM
+   matches code points, so only those without the other half."
+  #"[\uD800-\uDFFF]")
+
 (defn- scalar-string!
   "Retain valid UTF-16 exactly and reject unpaired surrogates before UTF-8 hashing.
    Node replaces malformed units with U+FFFD while JVM encoders use '?'. Comparing
    one-unit substrings keeps this linear scan identical on every supported host."
   [value]
-  (let [length (count value)]
+  (let [length (if (re-find surrogate value) (count value) 0)]
     (loop [offset 0]
       (when (< offset length)
         (let [unit (subs value offset (inc offset))]
@@ -220,17 +226,32 @@
             :else (recur (inc offset)))))))
   value)
 
+(defn- plain-word? [text] (re-matches #"[a-zA-Z][a-zA-Z0-9_-]*" text))
+
+(defn- plain-keyword?
+  "Spelled so that no reader could take it for anything else."
+  [value]
+  (and (keyword? value)
+       (plain-word? (name value))
+       (let [prefix (namespace value)]
+         (or (nil? prefix)
+             (plain-word? prefix)
+             ;; word by word: one pattern for all would recurse for each on the JVM
+             (every? plain-word? (str/split prefix #"\." -1))))))
+
 (defn- canonical-identifier
   [tag value]
   (when-let [identifier-namespace (namespace value)] (scalar-string! identifier-namespace))
   (scalar-string! (name value))
   (when-not
-   (try
+   (or
+    (plain-keyword? value)
+    (try
      (let [reread (edn/read-one (pr-str value))]
        (and ((if (= tag :keyword) keyword? symbol?) reread)
             (= (namespace value) (namespace reread))
             (= (name value) (name reread))))
-     (catch #?(:clj Exception :cljs :default) _ false))
+     (catch #?(:clj Exception :cljs :default) _ false)))
     (throw (ex-info "Identifier does not round trip through persisted EDN"
                     {:clio/error :clio.canonical/invalid-identifier})))
   [tag (namespace value) (name value)])
@@ -264,6 +285,18 @@
               {:clio/error :clio.canonical/unsupported-value
                :value value
                :value-type (str (type value))}))))
+
+(defn check-portable!
+  "Returns a value that has a canonical form, and throws what `canonical-form`
+   would for any other. Only its scalars can lack one, so nothing has to be put in
+   order."
+  [value]
+  (cond
+    (inst? value) (canonical-form value)
+    (map? value) (run! (fn [[k v]] (check-portable! k) (check-portable! v)) value)
+    (or (set? value) (sequential? value)) (run! check-portable! value)
+    :else (canonical-form value))
+  value)
 
 (defn canonical-edn
   [value]

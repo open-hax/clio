@@ -17,8 +17,11 @@ projection is disposable derived state.
 4. `[:event/stream :event/seq]` defines an order-sensitive stream slot. Two
    distinct events claiming the same slot are a concurrent-write conflict.
 5. Each stream revision after `1` directly names the previous stream event as a
-   cause. This first slice intentionally canonicalizes complete stream histories,
-   so sequences are contiguous from `1`.
+   cause. Stream histories are complete, so sequences are contiguous from `1`,
+   or from an explicit checkpoint: the record that older events of that stream
+   were compacted. Up to its checkpoint a stream may have gaps, and what is left
+   there is unchanged; after it nothing may be missing. Without a checkpoint a gap
+   is refused.
 6. Physical file order and file partitioning have no semantic authority.
 7. A projection is a pure fold over the canonical event order and can be deleted
    and reconstructed.
@@ -302,6 +305,68 @@ union -> historical-schema validation -> UUID dedupe
 
 The returned DAG preserves parent/child relationships separately from the replay
 vector so callers do not have to infer causality from vector adjacency.
+
+## Journals
+
+A ledger is read and validated as a whole on every append, which suits files that
+are small or written by many. `clio.infra.journal` is for the other case: one
+stream, written by one long-lived process, with too many events to read each time
+or to keep in memory.
+
+```clojure
+(require '[clio.infra.journal :as journal])
+
+(journal/create! "log" "counter:a")                  ; once
+(def log (journal/open! "log" catalog))              ; claims it; refused if in use
+(journal/append! log [{:event/type :counter/added :event/actor "me"
+                       :event/subject "counter:a" :event/data {:amount 1}}])
+(journal/event-at log 1)
+(journal/reduce-events log (fn [n event] (inc n)) 0 {:from 1 :to 100})
+(journal/subscribe! log (fn [events] ...))           ; once they are durable
+(journal/advance log (assoc journal/unprojected :projection/state 0) apply-event)
+(journal/compact! log {:through 100 :keep? wanted? :reason "older than 30 days"})
+(journal/close! log)
+```
+
+- **Batches.** `append!` makes ids, revisions, causes and schema references, and
+  validates every event before it writes any, with one flush for the batch.
+  `:expected/seq` refuses the batch if the journal has moved on. A write that fails
+  leaves the journal `:clio.journal/uncertain`: `close!` it, which lets go of its lock,
+  open it again, and give the `:events` of `:clio/append-recovery` to `append-exact!`,
+  which passes over those that arrived. Opening flushes what an earlier write left.
+  A batch is not a transaction on disk: after a crash a first part of it may be there.
+- **Segments.** Events are in ordinary ledger files of about 64 MB. A seal beside
+  each holds the SHA-256 of the bytes that were validated, so opening a journal
+  validates only what came after. Changed bytes under a seal are refused as
+  `:clio.journal/altered-history`. Seals detect damage, not a forger, who could
+  replace both. Deleting them only costs the time to validate again.
+- **One writer.** `writer.lock` is held while the journal is open, and released by
+  the kernel if the process dies. Do not append to segments with `ledger/append-event!`;
+  a journal that finds foreign bytes stops. Any number of others, also in other processes,
+  can read meanwhile with `open-reader`, which holds what was complete when it was opened.
+  After a compaction it refuses with `:clio.journal/compacted`; open another then.
+  `read-snapshot` gives all of a journal as plain ledgers, and
+  `canonicalize-journals` unites several journals, checkpoints included.
+- **Torn records.** An incomplete last line was never acknowledged. Opening refuses
+  it, or with `{:journal/torn-tail :set-aside}` moves it to a file of its own.
+- **Projections.** `advance` folds only what came after the position a projection
+  was saved at, and refuses one from a history the journal no longer has.
+- **Compaction.** Writes a new generation beside the old and then switches to it in
+  one atomic step. Compacted events are gone. The checkpoint keeps what they named of
+  other streams, so that canonical replay still wants those events and puts what is
+  left after them. An event of *another* stream, or a later one of this stream, that
+  names a dropped event as its cause is refused there, so keep events that are named:
+  only the event at `:through` may be missing, for the one that follows it.
+- **Times.** An entry may have its own `:event/at`, for what is recorded later than
+  it happened. Order is by revision, not by time.
+
+`clio.extern.js.lines/reader`, passed as `:journal/line-reader`, reads plain events
+several times as quickly in compiled ClojureScript and leaves the rest to the
+ordinary reader.
+
+Electron needs its own build of `fs-ext-extra-prebuilt` when that package has no
+binary for its version, and may need `fs/load-native-locks!` with `:resolve-from` to
+find it, as an application's entry script is not on Electron's command line.
 
 ## CLI
 

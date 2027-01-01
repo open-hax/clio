@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       fs-ext-extra-prebuilt:
-        specifier: 2.2.9
-        version: 2.2.9
+        specifier: 2.2.17
+        version: 2.2.17
       nbb:
         specifier: 1.5.212
         version: 1.5.212
@@ -30,8 +30,8 @@ packages:
   buffer@6.0.3:
     resolution: {integrity: sha512-FTiCpNxtwiZZHEZbcbTIcZjERVICn9yq/pDFkTl95/AxzD1naBctN7YO68riM/gLSDY7sdrMby8hofADYuuqOA==}
 
-  fs-ext-extra-prebuilt@2.2.9:
-    resolution: {integrity: sha512-NOL/BZ0/Fd0Mqb8PsGgFZ9TZqbYu3lTffS0ucGgdJ8xtEkAz+HLku1Ju30Ehdpvg7XM5kF1PfJYF/wbO5Hr42Q==}
+  fs-ext-extra-prebuilt@2.2.17:
+    resolution: {integrity: sha512-NtOTXTNJcpuVd4qGydGrVrxjv1vnijleIwb7rjaj7k/8tsTzm/1BvOkjTdH0ZbaGxnqTSPAiJ0fTkk5nTYrz3A==}
     engines: {node: '>= 8.0.0'}
 
   ieee754@1.2.1:
@@ -102,7 +102,7 @@ snapshots:
       base64-js: 1.5.1
       ieee754: 1.2.1
 
-  fs-ext-extra-prebuilt@2.2.9:
+  fs-ext-extra-prebuilt@2.2.17:
     dependencies:
       nan: 2.29.0
 

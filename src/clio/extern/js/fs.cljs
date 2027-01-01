@@ -1,6 +1,7 @@
 (ns clio.extern.js.fs
   (:refer-clojure :exclude [exists?])
-  (:require ["node:fs" :as fs]
+  (:require ["node:crypto" :as crypto]
+            ["node:fs" :as fs]
             ["node:module" :as node-module]
             ["node:path" :as node-path]))
 
@@ -359,3 +360,123 @@
   (swap! locked-paths dissoc target-path)
   (fs/closeSync fd)
   nil)
+
+;; --- segments of a journal ----------------------------------------------------
+
+(defn file-size
+  [path]
+  (.-size ^js (fs/statSync path)))
+
+(defn utf8-size
+  "How many bytes a text takes in a file."
+  [text]
+  (js/Buffer.byteLength text "utf8"))
+
+(defn- with-read-descriptor
+  [path f]
+  (refuse-locked-path! path)
+  (let [fd (.openSync fs path "r")]
+    (try (f fd) (finally (.closeSync fs fd)))))
+
+(defn- read-bytes
+  "Up to `length` bytes from `offset`; fewer only at the end of the file."
+  [fd offset length]
+  (let [buffer (js/Buffer.allocUnsafe length)]
+    (loop [filled 0]
+      (let [n (if (< filled length)
+                (.readSync fs fd buffer filled (- length filled) (+ offset filled))
+                0)]
+        (if (pos? n)
+          (recur (+ filled n))
+          (.subarray buffer 0 filled))))))
+
+(defn- decode!
+  "Refuses bytes that are not UTF-8, which would otherwise be replaced silently."
+  [path offset bytes]
+  (try
+    (.decode (js/TextDecoder. "utf-8" #js {:fatal true :ignoreBOM true}) bytes)
+    (catch :default cause
+      (throw (ex-info "File does not contain valid UTF-8"
+                      {:path path :offset offset :clio/error :clio.fs/invalid-utf8} cause)))))
+
+(defn read-lines
+  "The complete lines that start at byte `offset`, about `size` bytes of them but
+   at least one, as {:lines/text :lines/end}; nil if no complete line is left."
+  [path offset size]
+  (with-read-descriptor
+    path
+    (fn [fd]
+      (loop [size size]
+        (let [^js bytes (read-bytes fd offset size)
+              end (inc (.lastIndexOf bytes 10))]
+          (cond
+            (pos? end) {:lines/text (decode! path offset (.subarray bytes 0 end))
+                        :lines/end (+ offset end)}
+            (< (.-length bytes) size) nil
+            :else (recur (* 2 size))))))))
+
+(defn sha256-prefix
+  "The hash of the first `length` bytes of a file, or nil if it has fewer."
+  [path length]
+  (with-read-descriptor
+    path
+    (fn [fd]
+      (let [hash (crypto/createHash "sha256")]
+        (loop [offset 0]
+          (if (= offset length)
+            (.digest hash "hex")
+            (let [^js bytes (read-bytes fd offset (min 4194304 (- length offset)))]
+              (when (pos? (.-length bytes))
+                (.update hash bytes)
+                (recur (+ offset (.-length bytes)))))))))))
+
+(defn set-aside-tail!
+  "Move what a file has after byte `offset` to a new file `target`, unchanged."
+  [path offset target]
+  (refuse-locked-path! path)
+  (let [fd (.openSync fs path "r+")]
+    (try
+      (let [^js bytes (read-bytes fd offset (- (file-size path) offset))
+            kept (.openSync fs target "wx")]
+        (try
+          (.writeFileSync fs kept bytes)
+          (sync-file! kept target)
+          (finally (.closeSync fs kept)))
+        (sync-directory! (parent-path target))
+        (.ftruncateSync fs fd offset)
+        (sync-file! fd path))
+      (finally (.closeSync fs fd))))
+  target)
+
+(defn- busy-lock?
+  [cause]
+  (contains? #{"EAGAIN" "EACCES" "EWOULDBLOCK" "EBUSY" "ERROR_LOCK_VIOLATION"} (.-code cause)))
+
+(defn try-writer-lock!
+  "Claim `path`, a file that exists only to be locked, for as long as the caller
+   likes. Returns nil if another writer has it, in this process or elsewhere.
+   Released with release-lock!, or by the kernel when the process ends."
+  [path]
+  (let [target-path (absolute-path path)
+        locked? (try (refuse-locked-path! target-path) false (catch :default _ true))]
+    (when-not locked?
+      ;; first, so that without the binding no descriptor is left open
+      (let [native (load-native-lock-module!)
+            fd (.openSync fs target-path "r+")]
+        (try
+          (if (windows?)
+            (.lockFileExSync native fd
+                             (bit-or (native-constant "LOCKFILE_EXCLUSIVE_LOCK")
+                                     (native-constant "LOCKFILE_FAIL_IMMEDIATELY"))
+                             0 0 0xffffffff 0xffffffff)
+            (do
+              (try
+                (.flockSync native fd "exnb")
+                (catch :default cause
+                  (when-not (unsupported-flock? cause) (throw cause))))
+              (.fcntlSync native fd "setlk" (native-constant "F_WRLCK") 0 0)))
+          (swap! locked-paths assoc target-path (stat-identity (fs/fstatSync fd #js {:bigint true})))
+          {:lock/path path :lock/target-path target-path :lock/fd fd}
+          (catch :default cause
+            (.closeSync fs fd)
+            (when-not (busy-lock? cause) (throw cause))))))))

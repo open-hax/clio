@@ -1,12 +1,13 @@
 (ns clio.extern.jvm.fs
   (:refer-clojure :exclude [exists?])
   (:import [java.nio ByteBuffer]
-           [java.nio.channels FileChannel FileLock]
-           [java.nio.charset StandardCharsets]
+           [java.nio.channels FileChannel FileLock OverlappingFileLockException]
+           [java.nio.charset CharacterCodingException StandardCharsets]
            [java.nio.file CopyOption Files LinkOption NoSuchFileException OpenOption Path Paths
             StandardCopyOption StandardOpenOption]
            [java.nio.file.attribute BasicFileAttributes FileAttribute]
-           [java.util UUID]
+           [java.security MessageDigest]
+           [java.util HexFormat UUID]
            [java.util.concurrent.locks ReentrantLock]))
 
 (def ^:private ^"[Ljava.nio.file.LinkOption;" no-links (make-array LinkOption 0))
@@ -265,12 +266,135 @@
 
 (defn release-lock!
   [token]
-  (let [{:keys [^FileChannel channel ^FileLock file-lock]} (lock-entry token)]
+  (let [{:keys [^FileChannel channel ^FileLock file-lock writer?]} (lock-entry token)]
     (try
       (.release file-lock)
       (finally
         (try (.close channel)
              (finally
                (swap! active-locks dissoc (:lock/id token))
-               (.unlock process-guard))))))
+               ;; a writer lock outlives the call that took it, so it holds no guard
+               (when-not writer? (.unlock process-guard)))))))
   nil)
+
+;; --- segments of a journal ----------------------------------------------------
+
+(defn file-size
+  [path]
+  (Files/size (nio-path path)))
+
+(defn utf8-size
+  "How many bytes a text takes in a file."
+  [text]
+  (alength (.getBytes ^String text StandardCharsets/UTF_8)))
+
+(defn- with-read-channel
+  [path f]
+  (with-process-guard
+    #(do (refuse-locked-path! path)
+         (with-open [channel (FileChannel/open
+                              (nio-path path)
+                              (into-array OpenOption [StandardOpenOption/READ]))]
+           (f channel)))))
+
+(defn- read-bytes
+  "Up to `length` bytes from `offset`; fewer only at the end of the file."
+  ^bytes [^FileChannel channel offset length]
+  (let [buffer (ByteBuffer/allocate (int length))]
+    (loop [position (long offset)]
+      (when (.hasRemaining buffer)
+        (let [n (.read channel buffer position)]
+          (when (pos? n) (recur (+ position n))))))
+    (java.util.Arrays/copyOf (.array buffer) (.position buffer))))
+
+(defn- decode!
+  "Refuses bytes that are not UTF-8, which would otherwise be replaced silently."
+  [path offset ^bytes bytes length]
+  (try
+    (str (.decode (.newDecoder StandardCharsets/UTF_8)
+                  (ByteBuffer/wrap bytes 0 (int length))))
+    (catch CharacterCodingException cause
+      (throw (ex-info "File does not contain valid UTF-8"
+                      {:path path :offset offset :clio/error :clio.fs/invalid-utf8} cause)))))
+
+(defn read-lines
+  "The complete lines that start at byte `offset`, about `size` bytes of them but
+   at least one, as {:lines/text :lines/end}; nil if no complete line is left."
+  [path offset size]
+  (with-read-channel
+    path
+    (fn [channel]
+      (loop [size size]
+        (let [bytes (read-bytes channel offset size)
+              end (loop [i (dec (alength bytes))]
+                    (cond (neg? i) 0
+                          (= 10 (aget bytes i)) (inc i)
+                          :else (recur (dec i))))]
+          (cond
+            (pos? end) {:lines/text (decode! path offset bytes end)
+                        :lines/end (+ offset end)}
+            (< (alength bytes) size) nil
+            :else (recur (* 2 size))))))))
+
+(defn sha256-prefix
+  "The hash of the first `length` bytes of a file, or nil if it has fewer."
+  [path length]
+  (with-read-channel
+    path
+    (fn [channel]
+      (let [digest (MessageDigest/getInstance "SHA-256")]
+        (loop [offset 0]
+          (if (= offset length)
+            (.formatHex (HexFormat/of) (.digest digest))
+            (let [bytes (read-bytes channel offset (min 4194304 (- length offset)))]
+              (when (pos? (alength bytes))
+                (.update digest bytes)
+                (recur (+ offset (alength bytes)))))))))))
+
+(defn set-aside-tail!
+  "Move what a file has after byte `offset` to a new file `target`, unchanged."
+  [path offset target]
+  (with-process-guard
+    #(do
+       (refuse-locked-path! path)
+       (with-open [channel (FileChannel/open
+                            (nio-path path)
+                            (into-array OpenOption [StandardOpenOption/READ
+                                                    StandardOpenOption/WRITE]))]
+         (let [buffer (ByteBuffer/wrap
+                       (read-bytes channel offset (- (.size channel) offset)))]
+           (with-open [kept (FileChannel/open
+                             (nio-path target)
+                             (into-array OpenOption [StandardOpenOption/CREATE_NEW
+                                                     StandardOpenOption/WRITE]))]
+             (while (.hasRemaining buffer) (.write kept buffer))
+             (force-file! kept)))
+         (sync-directory! (parent-path target))
+         (.truncate channel offset)
+         (force-file! channel))))
+  target)
+
+(defn try-writer-lock!
+  "Claim `path`, a file that exists only to be locked, for as long as the caller
+   likes. Returns nil if another writer has it, in this process or elsewhere.
+   Released with release-lock!, or by the kernel when the process ends."
+  [path]
+  (with-process-guard
+    #(let [target-path (absolute-path path)
+           key (file-key target-path)]
+       ;; never open a second descriptor: closing it would drop the first's lock
+       (when-not (some (fn [entry] (= key (:file/key entry))) (vals @active-locks))
+         (let [channel (FileChannel/open
+                        (nio-path target-path)
+                        (into-array OpenOption [StandardOpenOption/READ
+                                                StandardOpenOption/WRITE]))
+               lock (try (.tryLock channel 0 Long/MAX_VALUE false)
+                         (catch OverlappingFileLockException _ nil)
+                         (catch Throwable cause (.close channel) (throw cause)))]
+           (if lock
+             (let [token (str (UUID/randomUUID))]
+               (swap! active-locks assoc token
+                      {:channel channel :file-lock lock :file/key key :writer? true
+                       :path path :target-path target-path})
+               {:lock/id token :lock/path path})
+             (do (.close channel) nil)))))))

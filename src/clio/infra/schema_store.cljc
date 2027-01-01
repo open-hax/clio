@@ -26,7 +26,8 @@
              "Schema snapshot must contain exactly one readable EDN form"
              {:path path :cause (str cause)}))))
 
-(defn- write-edn-atomically!
+(defn write-edn-atomically!
+  "Replace a small EDN file in one durable step."
   [path value]
   (let [tmp (str path ".tmp-" (runtime/random-uuid))]
     (try
